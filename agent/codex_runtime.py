@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, List
 from agent.display import redact_tool_args_for_display
 from agent.reasoning_summaries import redact_reasoning_fields
 from agent.redact import redact_sensitive_text
+from agent.retry_utils import jittered_backoff
 from agent.redact_phone_policy import redact_assistant_reply
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
@@ -1235,6 +1236,15 @@ def _sanitize_consumer_codex_request(agent: Any, request: dict[str, Any]) -> dic
     return sanitized
 
 
+def _interruptible_retry_pause(agent: Any, seconds: float) -> None:
+    """Sleep before re-opening the stream, in 200 ms slices so an interrupt is honoured promptly."""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if agent._interrupt_requested:
+            raise InterruptedError("Agent interrupted before Codex stream retry")
+        time.sleep(min(0.2, max(deadline - time.time(), 0.0)))
+
+
 def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta=None):
     """One streaming Responses API request over raw ``responses.create(stream=True)`` events."""
     import httpx as _httpx
@@ -1482,6 +1492,8 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 )
                 if not intercepted_events:  # zero-event attempt: never resend a pathological payload silently
                     api_kwargs = _prune_zero_event_retry_payload(api_kwargs, attempt + 1, max_stream_retries + 1)
+                # Re-opening instantly just re-fails against the same sick endpoint.
+                _interruptible_retry_pause(agent, jittered_backoff(attempt + 1, base_delay=1.0, max_delay=4.0))
                 continue
             except RuntimeError:
                 # "No terminal response"; Relay may still hold a finalizer-assembled response.
@@ -1499,6 +1511,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                         "Codex Responses pre-stream connect failed (attempt %s/%s); retrying. %s error=%s",
                         attempt + 1, max_stream_retries + 1, agent._client_log_context(), exc,
                     )
+                    _interruptible_retry_pause(agent, jittered_backoff(attempt + 1, base_delay=1.0, max_delay=4.0))
                     continue
                 _log_failure(exc)
                 raise
