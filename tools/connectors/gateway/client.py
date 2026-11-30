@@ -46,6 +46,9 @@ _MAX_RETRIES = 1
 _RETRY_ONCE_STATUSES = frozenset({502, 503, 504})
 # A 429 asking for a longer wait is returned to the model rather than holding the turn.
 _MAX_RETRY_AFTER_SECONDS = 10.0
+# A retry fired in the same tick just repeats the failure, so every retry path waits at least this
+# long on top of whatever Retry-After the gateway named.
+_RETRY_BASE_DELAY_SECONDS = 0.5
 # Gateway origins that rejected the single-call execute form; they get the array form for the process.
 _LEGACY_EXECUTE_ORIGINS: set[str] = set()
 _EXECUTE_ROUTE = "connectors.execute"
@@ -327,11 +330,10 @@ class ConnectorClient:
                                   request_id=(failure.request_id if failure else None) or request_id, call=self._call)
             if status == 400 and _rejects_single_call_form(payload):
                 return None
-            wait = _retry_wait(status, headers) if attempt < _MAX_RETRIES else None
+            wait = _retry_delay(status, headers) if attempt < _MAX_RETRIES else None
             if wait is not None:
                 logger.debug("Connector execute attempt %d got %d; retrying with same key", attempt + 1, status)
-                if wait:
-                    self._sleep(wait)
+                self._sleep(wait)
                 continue
             if failure is None:
                 raise parse_gateway_error(status, payload, headers)
@@ -418,6 +420,8 @@ class ConnectorClient:
             response = self._send(method, url, body, timeout=timeout, idempotency_key=idempotency_key,
                                   retry_transport=attempt < retries)
             if response is None:
+                if attempt < retries:
+                    self._sleep(_RETRY_BASE_DELAY_SECONDS)
                 continue
             status = int(getattr(response, "status_code", 0))
             request_id = response_request_id(response)
@@ -434,6 +438,9 @@ class ConnectorClient:
                     attempt + 1,
                     status,
                 )
+                # Same-tick re-requests just repeat the failure; wait like the execute path does.
+                self._sleep(_retry_delay(status, getattr(response, "headers", None))
+                            or _RETRY_BASE_DELAY_SECONDS)
                 continue
             raise error
         raise ToolGatewayError("connector request retries exhausted", code="TRANSPORT_ERROR", retryable=True)
@@ -550,6 +557,12 @@ def _retry_wait(status: int, headers: Optional[Mapping[str, Any]]) -> Optional[f
     except (TypeError, ValueError):
         return None
     return wait if 0 <= wait <= _MAX_RETRY_AFTER_SECONDS else None
+
+
+def _retry_delay(status: int, headers: Optional[Mapping[str, Any]]) -> Optional[float]:
+    """``_retry_wait`` with the floor every retry path owes: a 0 s retry is a same-tick replay."""
+    wait = _retry_wait(status, headers)
+    return None if wait is None else max(wait, _RETRY_BASE_DELAY_SECONDS)
 
 
 def _safe_json(response: Any) -> Any:
