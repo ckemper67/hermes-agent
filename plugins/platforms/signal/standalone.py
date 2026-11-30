@@ -2,6 +2,7 @@
 signal-cli JSON-RPC with Signal formatting, attachment batching and the process-wide rate-limit
 scheduler shared with the gateway adapter. Wired as the plugin's ``standalone_sender_fn``."""
 
+import asyncio
 import logging
 import os
 import time
@@ -36,16 +37,23 @@ async def _signal_send_batch(post, scheduler, rl, idx, n_batches, att_batch, bat
                 logger.error("Signal: rate-limit retries exhausted on batch %d/%d (%d attachments lost, "
                              "server retry_after=%s)", idx + 1, n_batches, n, retry_after_label)
                 return False
+            delay = rl.send_retry_delay(attempt, server_retry_after)
             logger.warning("Signal: rate-limited on batch %d/%d (attempt %d/%d, server retry_after=%s); "
-                           "scheduler will pace the retry",
-                           idx + 1, n_batches, attempt, max_attempts, retry_after_label)
+                           "retrying in %.1fs",
+                           idx + 1, n_batches, attempt, max_attempts, retry_after_label, delay)
+            # A text-only batch asks the scheduler for 0 tokens, so acquire() never paces it: the
+            # sleep below is the only thing standing between a 429 and an immediate re-429.
+            await asyncio.sleep(delay)
         except Exception as e:
             if attempt >= max_attempts:
                 logger.error("Signal: send error on batch %d/%d after %d attempts: %s",
                              idx + 1, n_batches, attempt, describe_proxy_error(e, env_proxy_for_redaction(target)) or str(e))
                 return False
-            logger.warning("Signal: transient error on batch %d/%d (attempt %d/%d): %s; will retry",
-                           idx + 1, n_batches, attempt, max_attempts, describe_proxy_error(e, env_proxy_for_redaction(target)) or str(e))
+            delay = rl.send_retry_delay(attempt)
+            logger.warning("Signal: transient error on batch %d/%d (attempt %d/%d): %s; retrying in %.1fs",
+                           idx + 1, n_batches, attempt, max_attempts,
+                           describe_proxy_error(e, env_proxy_for_redaction(target)) or str(e), delay)
+            await asyncio.sleep(delay)
 
 
 async def _send_signal(extra, chat_id, message, media_files=None):
@@ -114,7 +122,9 @@ async def _send_signal(extra, chat_id, message, media_files=None):
             warnings.append(f"Signal rate-limited {len(failed_batches)} batch(es) "
                             f"(#{', #'.join(str(b) for b in failed_batches)})")
         if failed_batches and len(failed_batches) == n_batches:
-            return _error(f"Signal: every batch ({n_batches}) hit rate limit; no attachments delivered")
+            what = "message" if not attachment_paths else "message and attachments"
+            return _error(f"Signal: every batch ({n_batches}) hit rate limit after "
+                          f"{rl.SIGNAL_RATE_LIMIT_MAX_ATTEMPTS} attempts; {what} not delivered")
         # Result-safe chat identifier for tool transcripts/log consumers.
         return _success("signal", "group:***" if str(chat_id).startswith("group:") else chat_id, warnings)
     except Exception as e:

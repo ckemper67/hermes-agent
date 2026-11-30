@@ -38,7 +38,7 @@ from plugins.platforms.signal.signal_format import markdown_to_signal
 from plugins.platforms.signal.signal_rate_limit import (
     SIGNAL_BATCH_PACING_NOTICE_THRESHOLD, SIGNAL_MAX_ATTACHMENTS_PER_MSG, SIGNAL_RATE_LIMIT_MAX_ATTEMPTS,
     SignalRateLimitError, _extract_retry_after_seconds, _format_wait, _is_signal_rate_limit_error,
-    _signal_send_timeout, get_scheduler)
+    _signal_send_timeout, get_scheduler, send_retry_delay)
 from gateway.platforms._shared import get_scoped_secret as _sig_secret
 from utils import TRUTHY_STRINGS
 
@@ -845,8 +845,12 @@ class SignalAdapter(BasePlatformAdapter):
                     logger.error("Signal: rate-limit retries exhausted on batch %s (%d attachments lost, "
                                  "server retry_after=%s)", label, n, retry_after)
                     return False
+                delay = send_retry_delay(attempt, e.retry_after)
                 logger.warning("Signal: rate-limited on batch %s (attempt %d/%d, server retry_after=%s); "
-                               "scheduler will pace the retry", label, attempt, max_attempts, retry_after)
+                               "retrying in %.1fs", label, attempt, max_attempts, retry_after, delay)
+                # Text-only sends ask the scheduler for 0 tokens, so it never paces them — without
+                # this sleep the retry fires instantly and gets rate-limited again.
+                await asyncio.sleep(delay)
                 continue
             duration = time.monotonic() - t0
             success, err_msg = self._validate_send_result(result) if result is not None else (False, None)

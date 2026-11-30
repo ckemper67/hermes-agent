@@ -1159,9 +1159,10 @@ class TestSignalSendMultipleImages:
         )
 
         assert len(captured) == 2
-        assert sleep_calls == [
-            pytest.approx(3 * SIGNAL_RATE_LIMIT_DEFAULT_RETRY_AFTER, abs=1.0)
-        ]
+        # The wait is split now: the sender's own exponential backoff before the retry, then the
+        # scheduler pacing the token bucket. The total is still the 3-token refill.
+        assert sum(sleep_calls) == pytest.approx(3 * SIGNAL_RATE_LIMIT_DEFAULT_RETRY_AFTER, abs=1.0)
+        assert all(seconds > 0 for seconds in sleep_calls)
 
 
 class TestSignalRateLimitDetection:

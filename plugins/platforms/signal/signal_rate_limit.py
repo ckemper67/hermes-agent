@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import re
 import time
 from typing import Any, Optional
@@ -20,9 +21,29 @@ logger = logging.getLogger(__name__)
 SIGNAL_MAX_ATTACHMENTS_PER_MSG = 32  # per-message attachment cap (Signal-{Android,Desktop} source)
 SIGNAL_RATE_LIMIT_BUCKET_CAPACITY = 50  # server-side token-bucket capacity for attachments
 SIGNAL_RATE_LIMIT_DEFAULT_RETRY_AFTER = 4  # fallback token refill interval for signal-cli < v0.14.3
-SIGNAL_RATE_LIMIT_MAX_ATTEMPTS = 2  # initial attempt + 1 retry
+SIGNAL_RATE_LIMIT_MAX_ATTEMPTS = 4  # initial attempt + 3 retries (each preceded by send_retry_delay)
 SIGNAL_BATCH_PACING_NOTICE_THRESHOLD = 10.0  # estimated wait above this → notify the user
 SIGNAL_RPC_ERROR_RATELIMIT = -5  # signal-cli (v0.14.3+) JSON-RPC error code for RateLimitException
+
+# Retry backoff for a failed send attempt. The scheduler paces ATTACHMENT sends by token, but a
+# text-only send asks for zero tokens, so ``acquire(0)`` returns instantly: without an explicit
+# sleep a 429'd text retried immediately and 429'd again (observed on cron deliveries).
+SIGNAL_SEND_BACKOFF_BASE_SECONDS = 2.0  # 2s, 4s, 8s … before retry 1, 2, 3
+SIGNAL_SEND_BACKOFF_CEILING_SECONDS = 45.0  # cap on one wait, and on a server Retry-After hint
+SIGNAL_SEND_BACKOFF_JITTER = 0.25  # up to +25% spread so concurrent retries don't collide
+
+
+def send_retry_delay(attempt: int, retry_after: Optional[float] = None, *, rng: Any = None) -> float:
+    """Seconds to sleep before the retry that follows failed ``attempt`` (1-based).
+
+    Exponential from ``SIGNAL_SEND_BACKOFF_BASE_SECONDS`` with jitter, never shorter than the
+    server's Retry-After hint, never longer than ``SIGNAL_SEND_BACKOFF_CEILING_SECONDS``."""
+    delay = min(SIGNAL_SEND_BACKOFF_BASE_SECONDS * (2 ** max(0, attempt - 1)),
+                SIGNAL_SEND_BACKOFF_CEILING_SECONDS)
+    if retry_after and retry_after > 0:
+        delay = max(delay, min(float(retry_after), SIGNAL_SEND_BACKOFF_CEILING_SECONDS))
+    return delay + (rng or random).uniform(0.0, delay * SIGNAL_SEND_BACKOFF_JITTER)
+
 
 
 class SignalRateLimitError(Exception):
