@@ -107,6 +107,19 @@ class TestStandaloneSendBackoff:
         assert len(sleeps) == rl.SIGNAL_RATE_LIMIT_MAX_ATTEMPTS - 1
         assert all(delay > 0 for delay in sleeps)
 
+    def test_transport_failure_reports_the_error_not_a_rate_limit(self, sleeps):
+        """A dead daemon / unregistered account must not be reported as throttling."""
+        async def _post(attachments, message):
+            raise ConnectionError("All connection attempts failed")
+
+        outcome = asyncio.run(standalone._signal_send_batch(
+            _post, _RecordingScheduler(), rl, 0, 1, [], "weekly report", "http://127.0.0.1:8080"))
+
+        assert isinstance(outcome, dict) and "error" in outcome
+        assert "rate limit" not in outcome["error"].lower()
+        assert "connection attempts failed" in outcome["error"]
+        assert len(sleeps) == rl.SIGNAL_RATE_LIMIT_MAX_ATTEMPTS - 1
+
 
 class TestLiveAdapterSendBackoff:
     def test_rate_limited_attachment_batch_waits_before_retrying(self, monkeypatch):

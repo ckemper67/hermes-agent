@@ -46,9 +46,13 @@ async def _signal_send_batch(post, scheduler, rl, idx, n_batches, att_batch, bat
             await asyncio.sleep(delay)
         except Exception as e:
             if attempt >= max_attempts:
+                detail = describe_proxy_error(e, env_proxy_for_redaction(target)) or str(e)
                 logger.error("Signal: send error on batch %d/%d after %d attempts: %s",
-                             idx + 1, n_batches, attempt, describe_proxy_error(e, env_proxy_for_redaction(target)) or str(e))
-                return False
+                             idx + 1, n_batches, attempt, detail)
+                # Not a rate limit: report the transport error itself, so a down daemon or an
+                # unregistered account is not misreported as throttling by the caller.
+                return _error(f"Signal send failed on batch {idx + 1}/{n_batches} after "
+                              f"{max_attempts} attempts: {detail}")
             delay = rl.send_retry_delay(attempt)
             logger.warning("Signal: transient error on batch %d/%d (attempt %d/%d): %s; retrying in %.1fs",
                            idx + 1, n_batches, attempt, max_attempts,
